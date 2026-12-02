@@ -160,7 +160,7 @@ html,body{margin:0;background:transparent;font-family:sans-serif;overflow:hidden
 .st{position:absolute;width:%ST%px;height:%ST%px;border-radius:50%;transition:transform 1.3s cubic-bezier(.2,.8,.25,1),opacity .8s}
 .b{background:radial-gradient(circle at 35% 30%,#777,#0d0d0d 65%);box-shadow:1px 2px 3px rgba(0,0,0,.35)}
 .w{background:radial-gradient(circle at 35% 30%,#fff,#cfcfcf 70%);border:1px solid #999;box-sizing:border-box;box-shadow:1px 2px 3px rgba(0,0,0,.35)}
-.cr{background:radial-gradient(circle,#2a1c0e 35%,#6b4a24 68%,transparent 72%)}
+.cr{background:radial-gradient(circle,#1a1008 0 20%,#d4561c 23% 36%,#7a4a2a 39% 58%,rgba(70,45,25,.4) 61% 70%,transparent 73%);transform:scale(1.3);box-shadow:none}
 @keyframes sm{0%,100%{transform:translate(0,0)}25%{transform:translate(-1px,1px)}75%{transform:translate(1px,-1px)}}
 @keyframes bg{0%,100%{transform:translate(0,0) rotate(0)}25%{transform:translate(-7px,4px) rotate(-.6deg)}50%{transform:translate(6px,-5px) rotate(.5deg)}75%{transform:translate(-4px,-6px) rotate(-.4deg)}}
 @keyframes sx{0%,100%{transform:translateX(-9px)}50%{transform:translateX(9px)}}
@@ -181,9 +181,15 @@ _TSUNAMI_CSS = """
 """
 
 _METEOR_CSS = """
-#met{position:absolute;width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffe9a8,#ff7a1a 55%,#8a1a00);box-shadow:-34px -34px 44px 9px rgba(255,120,30,.55);z-index:4;transition:transform .8s cubic-bezier(.6,0,1,.8);opacity:0}
+#met{position:absolute;width:90px;height:90px;z-index:4;transition:transform 1s cubic-bezier(.4,.05,.8,.6);opacity:0}
+#met svg{transform:scale(1.35);transform-origin:45px 45px}
+.rock{transform-origin:45px 45px;animation:spin .45s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 #zone{position:absolute;border:2px dashed #e53935;background:rgba(229,57,53,.15);opacity:0;z-index:2;animation:blink .6s infinite}
 .cr.new{opacity:0;transition:opacity .6s}
+.shock{position:absolute;transform:translate(-50%,-50%);border-radius:50%;border:5px solid #ffb347;box-shadow:0 0 18px #ff6a00,inset 0 0 12px #ff6a00;z-index:3;animation:shockw .8s ease-out forwards}
+@keyframes shockw{from{width:10px;height:10px;opacity:1}to{width:300px;height:300px;opacity:0}}
+.spark{position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:radial-gradient(#fff6c8,#ff8a1f);z-index:4;transition:transform .9s ease-out,opacity .9s}
 """
 
 _COMMON_JS = """
@@ -218,15 +224,22 @@ const met=$('met'),zone=$('zone'),crater=$('newcr');
 warn.style.top='16px';warn.style.height='54px';warn.style.fontSize='22px';
 setS('INPUT LOCKED · INCOMING');
 setTimeout(()=>{show('WARNING — METEOR INBOUND');zone.style.opacity=1},300);
-setTimeout(()=>{met.style.opacity=1;met.style.transform='translate(0,0)'},1500);
+setTimeout(()=>{met.style.opacity=1;met.style.transform='translate(0,0)'},1300);
 setTimeout(()=>{
   flash.style.opacity=.9;setTimeout(()=>flash.style.opacity=0,150);
   met.style.opacity=0;zone.style.opacity=0;shake('shake-b');setS('IMPACT');
   (DATA.destroyed||[]).forEach(d=>{const e=stoneAt(d.pos[0],d.pos[1]);if(!e)return;
     e.style.transition='transform .6s,opacity .6s';e.style.transform='scale(1.7)';e.style.opacity=0});
   crater.style.opacity=1;
+  const px=X(DATA.center[1]),py=Y(DATA.center[0]);
+  const sw=document.createElement('div');sw.className='shock';sw.style.left=px+'px';sw.style.top=py+'px';board.appendChild(sw);
+  for(let i=0;i<16;i++){
+    const sp=document.createElement('div');sp.className='spark';sp.style.left=px+'px';sp.style.top=py+'px';board.appendChild(sp);
+    const a=Math.random()*6.283,d=50+Math.random()*90;
+    requestAnimationFrame(()=>requestAnimationFrame(()=>{sp.style.transform='translate('+Math.cos(a)*d+'px,'+Math.sin(a)*d+'px) scale(.3)';sp.style.opacity=0}));
+  }
 },2300);
-setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},3400);
+setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},3500);
 """
 
 _QUAKE_JS = """
@@ -237,6 +250,18 @@ setTimeout(()=>{shake(cls);setS(DATA.axis==='H'?'QUAKE · LEFT-RIGHT':'QUAKE · 
 setTimeout(()=>{MV.forEach((m,i)=>slide(m,((i*37)%260)+'ms','transform .55s cubic-bezier(.3,1.5,.5,1)'));setS('STONES SHIFTING')},2100);
 setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},3700);
 """
+
+_METEOR_SVG = (
+    '<svg width="90" height="90" viewBox="0 0 90 90" style="overflow:visible">'
+    '<defs><linearGradient id="tg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#ffd27a" stop-opacity=".95"/>'
+    '<stop offset=".45" stop-color="#ff6a1a" stop-opacity=".6"/><stop offset="1" stop-color="#ff3b00" stop-opacity="0"/></linearGradient>'
+    '<radialGradient id="mg" cx=".4" cy=".35" r=".75"><stop offset="0" stop-color="#fff2b0"/>'
+    '<stop offset=".45" stop-color="#ff8a1f"/><stop offset="1" stop-color="#7a1f05"/></radialGradient></defs>'
+    '<polygon points="32,34 58,60 180,-80" fill="url(#tg)"/>'
+    '<polygon points="40,30 60,52 135,-48" fill="#ffe08a" opacity=".45"/>'
+    '<g class="rock"><polygon points="45,25 58,29 66,41 63,56 51,65 36,63 26,52 28,37" fill="url(#mg)" stroke="#5a1a05" stroke-width="2"/>'
+    '<polyline points="38,40 46,48 44,58" stroke="#ffe08a" stroke-width="2" fill="none"/>'
+    '<polyline points="52,36 56,46" stroke="#ffe08a" stroke-width="1.5" fill="none"/></g></svg>')
 
 _HAND_SVG = (
     f'<svg id="handsvg" width="{BW}" height="{BW}" style="position:absolute;left:0;top:0;overflow:visible;z-index:4;pointer-events:none">'
@@ -300,7 +325,7 @@ def build_anim(an):
         cr, cc = an["center"]
         body.append(_stone(cr, cc, g.CRATER, 'id="newcr"').replace('class="st cr"', 'class="st cr new"'))
         body.append(f'<div id="zone" style="left:{PAD + cc * CS - 3 * CS // 2}px;top:{PAD + cr * CS - 3 * CS // 2}px;width:{3 * CS}px;height:{3 * CS}px"></div>')
-        body.append(f'<div id="met" style="left:{PAD + cc * CS - 22}px;top:{PAD + cr * CS - 22}px;transform:translate(340px,-340px)"></div>')
+        body.append(f'<div id="met" style="left:{PAD + cc * CS - 45}px;top:{PAD + cr * CS - 45}px;transform:translate(270px,-270px)">{_METEOR_SVG}</div>')
         kind_js = _METEOR_JS
     elif kind == "GIANT":
         body.append(_HAND_SVG)
@@ -340,10 +365,10 @@ def board_css():
                 continue
             bg = {g.BLACK: "radial-gradient(circle at 35% 30%,#777,#0d0d0d 65%)",
                   g.WHITE: "radial-gradient(circle at 35% 30%,#fff,#cfcfcf 70%)",
-                  g.CRATER: "radial-gradient(circle,#2a1c0e 35%,#6b4a24 70%)"}[v]
+                  g.CRATER: "radial-gradient(circle,#1a1008 0 20%,#d4561c 23% 36%,#7a4a2a 39% 58%,rgba(70,45,25,.4) 61% 70%,transparent 73%)"}[v]
             ring = "box-shadow:0 0 0 2px #e53935!important;" if S.last == (r, c) else ""
             rules.append(f".st-key-c_{r}_{c} button{{background:{bg}!important;color:transparent!important;"
-                         f"transform:scale(.86);{ring}}}")
+                         f"transform:scale({1.15 if v == g.CRATER else .86});{ring}}}")
     return "<style>" + base + "".join(rules) + "</style>"
 
 
