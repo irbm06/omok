@@ -128,6 +128,50 @@ def meteor(b, rng=random):
     return new, dict(center=(cr, cc), destroyed=destroyed)
 
 
+def giant(b, rng=random, n=None):
+    """거신병: 로봇 손이 돌 n개를 집어 빈칸 아무 곳에나 옮겨 놓는다. 겹침 없음."""
+    pool = stones(b)
+    empties = [(r, c) for r in range(N) for c in range(N) if b[r][c] == EMPTY]
+    n = min(n or rng.randint(3, 5), len(pool), len(empties))
+    picked = rng.sample(pool, n)
+    dests = rng.sample(empties, n)
+    new = copy_board(b)
+    for r, c in picked:
+        new[r][c] = EMPTY
+    moves = []
+    for (r, c), (tr, tc) in zip(picked, dests):
+        new[tr][tc] = b[r][c]
+        moves.append(dict(fr=(r, c), to=(tr, tc), who=b[r][c]))
+    return new, moves
+
+
+def quake(b, rng=random):
+    """지진: 판이 좌우(H) 또는 상하(V)로 흔들려 돌이 그 축을 따라 1~2칸씩 흩어진다.
+    보드 밖으로는 나가지 않고, 막히면 가능한 칸까지만 이동한다."""
+    axis = rng.choice(["H", "V"])
+    new = copy_board(b)
+    order = stones(b)
+    for r, c in order:
+        new[r][c] = EMPTY
+    rng.shuffle(order)
+    moves = []
+    for r, c in order:
+        who = b[r][c]
+        sgn = rng.choice([-1, 1])
+        steps = rng.randint(1, 2)
+        dest = None
+        for t in range(steps, -1, -1):
+            rr, cc = (r, c + sgn * t) if axis == "H" else (r + sgn * t, c)
+            if inb(rr, cc) and new[rr][cc] == EMPTY:
+                dest = (rr, cc)
+                break
+        if dest is None:
+            dest = _nearest_free(new, r, c)
+        new[dest[0]][dest[1]] = who
+        moves.append(dict(fr=(r, c), to=dest, who=who))
+    return new, moves, axis
+
+
 # ---------------------------------------------------------------- AI
 def _pattern(cnt, open_ends):
     if cnt >= 5:
@@ -179,10 +223,6 @@ def candidates(b):
     return near
 
 
-def win_cells(b, who):
-    return [(r, c) for r, c in candidates(b) if makes_five(b, r, c, who)]
-
-
 def rank_cells(b, me):
     you = opp(me)
     out = []
@@ -228,36 +268,15 @@ def llm_pick(api_key, model, board, ranked, timeout=8):
         return None, "", f"{type(e).__name__}: {str(e)[:80]}"
 
 
-def ai_decide(board, uses_ai, moves, api_key="", model=DEFAULT_MODEL, rng=random):
-    """AI의 한 턴 결정. action: place | double | remove | none"""
-    me, you = WHITE, BLACK
+def ai_decide(board, api_key="", model=DEFAULT_MODEL, rng=random):
+    """AI의 한 턴 결정. 승리 > 필수 방어 > 공격·방어 균형 점수 순. 키가 있으면 상위 후보 중 Groq가 선택."""
+    me = WHITE
     ranked = rank_cells(board, me)
     if not ranked:
         return dict(action="none")
     best = ranked[0]
     if makes_five(board, best[3], best[4], me):
         return dict(action="place", cells=[(best[3], best[4])], comment="끝이야.", llm_err="")
-
-    if moves >= 5:  # 특수 능력은 PHASE 02 이후
-        if uses_ai.get("double", 0) > 0:
-            for _t, _a, _d, r, c in sorted(ranked, key=lambda x: -x[1])[:12]:
-                board[r][c] = me
-                c2 = next(iter(win_cells(board, me)), None)
-                board[r][c] = EMPTY
-                if c2:
-                    return dict(action="double", cells=[(r, c), c2], comment="이중 착수!", llm_err="")
-        if uses_ai.get("remove", 0) > 0:
-            threats = win_cells(board, you)
-            if len(threats) >= 2:
-                pick, pick_n = None, len(threats)
-                for r, c in stones(board, you):
-                    board[r][c] = EMPTY
-                    n = len(win_cells(board, you))
-                    board[r][c] = you
-                    if n < pick_n:
-                        pick, pick_n = (r, c), n
-                if pick and pick_n <= 1:
-                    return dict(action="remove", cells=[pick], comment="그 돌, 치워줄게.", llm_err="")
 
     choice, comment, err = best, rng.choice(_LINES), ""
     if api_key and best[0] < 10000:  # 강제수(승리·필수 방어)는 LLM에 맡기지 않는다
