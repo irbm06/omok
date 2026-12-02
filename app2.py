@@ -1,20 +1,23 @@
 """AI 대전형 아케이드 오목 — Streamlit 앱. 실행: streamlit run app.py"""
+import json
 import os
 import random
 import time
 
 import streamlit as st
+import streamlit.components.v1 as components
 
-import board_ui
 import game_logic as g
 
 st.set_page_config(page_title="오목", page_icon="⚫", layout="wide")
 
 S = st.session_state
 ANIM_SCALE = float(os.environ.get("OMOK_ANIM_SCALE", "1"))  # 테스트용: 0 이면 대기 없음
-MIN_GAP = 6                                                  # 이벤트 사이 최소 착수 수
+MIN_GAP = 6                    # 이벤트 사이 최소 착수 수
+CS, PAD, ST = 36, 18, 30       # 애니메이션 보드: 칸 / 여백 / 돌 지름
+BW = 14 * CS + 2 * PAD         # 540px
+HALF = ST // 2
 COLS = "ABCDEFGHIJKLMNO"
-board_component = board_ui.get_board_component()
 
 
 def coord(r, c):
@@ -31,9 +34,6 @@ def init_state():
     S.last_event_at = 0
     S.events_n = 0
     S.anim = None
-    S.mode = None
-    S.double_left = 0
-    S.uses = {"player": {"remove": 1, "double": 1}, "ai": {"remove": 1, "double": 1}}
     S.log = [("CLASSIC", "게임 시작 — 흑(●) 선공")]
     S.ai_say = ""
     S.llm_err = ""
@@ -95,8 +95,7 @@ def trigger_event():
     S.last = None
     S.last_event_at = S.moves
     S.events_n += 1
-    S.anim_seq = S.get("anim_seq", 0) + 1
-    S.anim = dict(id=S.anim_seq, kind=kind, before=before, dur=dur, **payload)
+    S.anim = dict(kind=kind, before=before, dur=dur, **payload)
     log(kind, msg)
 
 
@@ -113,120 +112,271 @@ def end_turn(who):
 
 
 def on_cell(r, c):
-    if S.turn != g.PLAYER or S.winner or S.anim:
+    if S.turn != g.PLAYER or S.winner or S.anim or S.board[r][c] != g.EMPTY:
         return
-    if not (0 <= r < g.N and 0 <= c < g.N):
+    place(g.PLAYER, r, c)
+    if check_end():
         return
-    b = S.board
-    if S.mode == "remove":
-        if b[r][c] != g.AI:
-            return
-        b[r][c] = g.EMPTY
-        S.uses["player"]["remove"] -= 1
-        S.mode, S.last = None, None
-        log("ABILITY", f"제거 능력 — AI 돌 {coord(r, c)} 제거")
-        end_turn(g.PLAYER)
-        return
-    if b[r][c] != g.EMPTY:
-        return
-    if S.mode == "double":
-        if S.double_left == 2:
-            S.uses["player"]["double"] -= 1
-            log("ABILITY", "이중 착수 발동")
-        place(g.PLAYER, r, c)
-        S.double_left -= 1
-        if check_end() or S.double_left > 0:
-            return
-        S.mode = None
-    else:
-        place(g.PLAYER, r, c)
-        if check_end():
-            return
     end_turn(g.PLAYER)
-
-
-def on_board_click():
-    v = S.get("omok_board")
-    if isinstance(v, dict) and "r" in v and "c" in v:
-        on_cell(int(v["r"]), int(v["c"]))
 
 
 def apply_ai(d):
     S.ai_say = d.get("comment", "")
     S.llm_err = d.get("llm_err", "")
-    act = d["action"]
-    if act == "none":
+    if d["action"] == "none":
         S.winner = "draw"
         return
-    if act == "remove":
-        r, c = d["cells"][0]
-        S.board[r][c] = g.EMPTY
-        S.uses["ai"]["remove"] -= 1
-        S.last = None
-        log("ABILITY", f"AI 제거 능력 — 내 돌 {coord(r, c)} 제거")
-        end_turn(g.AI)
+    r, c = d["cells"][0]
+    place(g.AI, r, c)
+    if check_end():
         return
-    if act == "double":
-        S.uses["ai"]["double"] -= 1
-        log("ABILITY", "AI 이중 착수 발동")
-    for r, c in d["cells"]:
-        place(g.AI, r, c)
-        if check_end():
-            return
     end_turn(g.AI)
 
 
-def set_mode(m):
-    S.mode = m
-    S.double_left = 2 if m == "double" else 0
+# ---------------------------------------------------------------- 애니메이션 HTML (div 돌 + 로봇 팔은 SVG)
+def _grid_svg():
+    lines = []
+    for i in range(g.N):
+        p = PAD + i * CS
+        lines.append(f'<line x1="{PAD}" y1="{p}" x2="{BW - PAD}" y2="{p}"/>')
+        lines.append(f'<line x1="{p}" y1="{PAD}" x2="{p}" y2="{BW - PAD}"/>')
+    dots = "".join(f'<circle cx="{PAD + c * CS}" cy="{PAD + r * CS}" r="4"/>'
+                   for r, c in [(3, 3), (3, 11), (11, 3), (11, 11), (7, 7)])
+    return (f'<svg class="grid" width="{BW}" height="{BW}"><g stroke="#5a3d1a" stroke-width="1">{"".join(lines)}</g>'
+            f'<g fill="#5a3d1a">{dots}</g></svg>')
 
 
-def cancel_mode():
-    S.mode, S.double_left = None, 0
+def _stone(r, c, v, extra=""):
+    cls = {g.BLACK: "b", g.WHITE: "w", g.CRATER: "cr"}[v]
+    return (f'<div class="st {cls}" {extra} style="left:{PAD + c * CS - HALF}px;top:{PAD + r * CS - HALF}px"></div>')
 
 
-# ---------------------------------------------------------------- 사이드바
-with st.sidebar:
-    st.header("설정")
-    groq_key = st.text_input("Groq API Key (BYOK)", type="password", key="groq_key",
-                             help="브라우저 세션에만 보관되며 저장·로그되지 않습니다.")
-    model = st.text_input("모델", value=g.DEFAULT_MODEL, key="groq_model")
-    st.slider("이벤트 발생 확률 (%)", 0, 60, 30, 5, key="event_prob")
-    if groq_key:
-        st.caption("AI: Groq 연동 중 (강제수는 직접 계산)")
-        if S.llm_err:
-            st.warning(f"Groq 호출 실패 → 기본 AI로 대체: {S.llm_err}")
+_CSS = """
+html,body{margin:0;background:transparent;font-family:sans-serif;overflow:hidden}
+#wrap{width:%BW%px;transform-origin:top left}
+#status{font:600 13px monospace;letter-spacing:.12em;color:#555;height:24px}
+#board{position:relative;width:%BW%px;height:%BW%px;background:#e3b869;border-radius:6px;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+#board .grid{position:absolute;left:0;top:0}
+.st{position:absolute;width:%ST%px;height:%ST%px;border-radius:50%;transition:transform 1.3s cubic-bezier(.2,.8,.25,1),opacity .8s}
+.b{background:radial-gradient(circle at 35% 30%,#777,#0d0d0d 65%);box-shadow:1px 2px 3px rgba(0,0,0,.35)}
+.w{background:radial-gradient(circle at 35% 30%,#fff,#cfcfcf 70%);border:1px solid #999;box-sizing:border-box;box-shadow:1px 2px 3px rgba(0,0,0,.35)}
+.cr{background:radial-gradient(circle,#2a1c0e 35%,#6b4a24 68%,transparent 72%)}
+@keyframes sm{0%,100%{transform:translate(0,0)}25%{transform:translate(-1px,1px)}75%{transform:translate(1px,-1px)}}
+@keyframes bg{0%,100%{transform:translate(0,0) rotate(0)}25%{transform:translate(-7px,4px) rotate(-.6deg)}50%{transform:translate(6px,-5px) rotate(.5deg)}75%{transform:translate(-4px,-6px) rotate(-.4deg)}}
+@keyframes sx{0%,100%{transform:translateX(-9px)}50%{transform:translateX(9px)}}
+@keyframes sy{0%,100%{transform:translateY(-9px)}50%{transform:translateY(9px)}}
+@keyframes blink{50%{opacity:.55}}
+.shake-s{animation:sm .12s infinite}
+.shake-b{animation:bg .08s infinite}
+.shake-x{animation:sx .07s infinite}
+.shake-y{animation:sy .07s infinite}
+#warn{position:absolute;left:0;right:0;top:%WTOP%px;height:80px;background:rgba(200,0,20,.9);color:#fff;font:800 26px monospace;display:none;align-items:center;justify-content:center;letter-spacing:.06em;animation:blink .5s infinite;z-index:5}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;z-index:6;pointer-events:none;transition:opacity .15s}
+"""
+
+_TSUNAMI_CSS = """
+.ring{position:absolute;left:50%;top:50%;border:4px solid rgba(255,255,255,.85);border-radius:50%;transform:translate(-50%,-50%);opacity:0;z-index:3}
+.ring.go{animation:ripple 1.4s ease-out forwards}
+@keyframes ripple{from{width:10px;height:10px;opacity:.9}to{width:1100px;height:1100px;opacity:0}}
+"""
+
+_METEOR_CSS = """
+#met{position:absolute;width:44px;height:44px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#ffe9a8,#ff7a1a 55%,#8a1a00);box-shadow:-34px -34px 44px 9px rgba(255,120,30,.55);z-index:4;transition:transform .8s cubic-bezier(.6,0,1,.8);opacity:0}
+#zone{position:absolute;border:2px dashed #e53935;background:rgba(229,57,53,.15);opacity:0;z-index:2;animation:blink .6s infinite}
+.cr.new{opacity:0;transition:opacity .6s}
+"""
+
+_COMMON_JS = """
+const MV=DATA.moves||[],$=id=>document.getElementById(id);
+const X=c=>PAD+c*CS,Y=r=>PAD+r*CS;
+const board=$('board'),status=$('status'),warn=$('warn'),flash=$('flash');
+const setS=t=>status.textContent=t,shake=c=>board.className=c||'';
+const show=t=>{warn.textContent=t;warn.style.display='flex'},hide=()=>{warn.style.display='none'};
+const stoneAt=(r,c)=>$('s'+r+'_'+c);
+function slide(m,delay,trans){
+  const e=stoneAt(m.fr[0],m.fr[1]);if(!e)return null;
+  if(trans)e.style.transition=trans;
+  e.style.transitionDelay=delay;
+  e.style.transform='translate('+(m.to[1]-m.fr[1])*CS+'px,'+(m.to[0]-m.fr[0])*CS+'px)';
+  return e;
+}
+function fit(){const s=Math.min(1,window.innerWidth/BW);$('wrap').style.transform='scale('+s+')'}
+window.addEventListener('resize',fit);fit();
+"""
+
+_TSUNAMI_JS = """
+setS('INPUT LOCKED · TREMOR');shake('shake-s');
+setTimeout(()=>{show('WARNING — TSUNAMI EVENT');setS('WARNING')},900);
+setTimeout(()=>{shake('shake-b');setS('SHOCK')},2000);
+setTimeout(()=>{document.querySelectorAll('.ring').forEach((r,i)=>setTimeout(()=>r.classList.add('go'),i*350));setS('WAVE')},3000);
+setTimeout(()=>{MV.forEach(m=>{const e=slide(m,(m.dist*0.07)+'s');if(e&&m.removed)e.style.opacity=0});setS('STONES SLIDING')},3200);
+setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},5200);
+"""
+
+_METEOR_JS = """
+const met=$('met'),zone=$('zone'),crater=$('newcr');
+warn.style.top='16px';warn.style.height='54px';warn.style.fontSize='22px';
+setS('INPUT LOCKED · INCOMING');
+setTimeout(()=>{show('WARNING — METEOR INBOUND');zone.style.opacity=1},300);
+setTimeout(()=>{met.style.opacity=1;met.style.transform='translate(0,0)'},1500);
+setTimeout(()=>{
+  flash.style.opacity=.9;setTimeout(()=>flash.style.opacity=0,150);
+  met.style.opacity=0;zone.style.opacity=0;shake('shake-b');setS('IMPACT');
+  (DATA.destroyed||[]).forEach(d=>{const e=stoneAt(d.pos[0],d.pos[1]);if(!e)return;
+    e.style.transition='transform .6s,opacity .6s';e.style.transform='scale(1.7)';e.style.opacity=0});
+  crater.style.opacity=1;
+},2300);
+setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},3400);
+"""
+
+_QUAKE_JS = """
+const cls=DATA.axis==='H'?'shake-x':'shake-y';
+setS('INPUT LOCKED · TREMOR');shake('shake-s');
+setTimeout(()=>{show('WARNING — EARTHQUAKE EVENT');setS('WARNING')},700);
+setTimeout(()=>{shake(cls);setS(DATA.axis==='H'?'QUAKE · LEFT-RIGHT':'QUAKE · UP-DOWN')},1500);
+setTimeout(()=>{MV.forEach((m,i)=>slide(m,((i*37)%260)+'ms','transform .55s cubic-bezier(.3,1.5,.5,1)'));setS('STONES SHIFTING')},2100);
+setTimeout(()=>{hide();shake('');setS('STABLE · UNLOCKING')},3700);
+"""
+
+_HAND_SVG = (
+    f'<svg id="handsvg" width="{BW}" height="{BW}" style="position:absolute;left:0;top:0;overflow:visible;z-index:4;pointer-events:none">'
+    '<defs><linearGradient id="gm" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#b9c2cb"/>'
+    '<stop offset=".5" stop-color="#7c8793"/><stop offset="1" stop-color="#4a535c"/></linearGradient></defs>'
+    '<g id="hg" style="transform:translate(-100px,-200px)">'
+    '<rect x="-7" y="-900" width="14" height="860" fill="url(#gm)"/>'
+    '<rect x="-10" y="-60" width="20" height="14" rx="3" fill="#c0392b"/>'
+    '<rect x="-19" y="-48" width="38" height="22" rx="5" fill="url(#gm)" stroke="#333"/>'
+    '<g id="fl" style="transform-origin:-13px -32px;transition:transform .15s"><polygon points="-22,-32 -13,-32 -14,6 -20,18 -24,8" fill="url(#gm)" stroke="#333"/></g>'
+    '<g id="fr" style="transform-origin:13px -32px;transition:transform .15s"><polygon points="22,-32 13,-32 14,6 20,18 24,8" fill="url(#gm)" stroke="#333"/></g>'
+    '</g></svg>')
+
+_GIANT_JS = """
+const h=$('hg'),fl=$('fl'),fr=$('fr'),ease='cubic-bezier(.4,0,.2,1)';
+const fingers=o=>{fl.style.transform='rotate('+(o?26:0)+'deg)';fr.style.transform='rotate('+(o?-26:0)+'deg)'};
+const hstep=(x,y,dur,e,sx,sy)=>{
+  h.style.transition='transform '+dur+'ms '+ease;h.style.transform='translate('+x+'px,'+y+'px)';
+  if(e){e.style.transition='transform '+dur+'ms '+ease;e.style.transform='translate('+(x-sx)+'px,'+(y-sy)+'px)'}
+};
+setS('INPUT LOCKED · ROBOT ARM');shake('shake-s');
+show('WARNING — GIANT ROBOT EVENT');
+h.style.transform='translate('+X(MV[0].fr[1])+'px,-170px)';fingers(true);
+setTimeout(()=>{hide();shake('')},1400);
+let t=800,lastX=X(MV[0].fr[1]);
+MV.forEach(m=>{
+  const sx=X(m.fr[1]),sy=Y(m.fr[0]),tx=X(m.to[1]),ty=Y(m.to[0]),e=stoneAt(m.fr[0],m.fr[1]);
+  setTimeout(()=>{fingers(true);hstep(sx,sy-44,450)},t);t+=450;
+  setTimeout(()=>hstep(sx,sy,180),t);t+=180;
+  setTimeout(()=>{fingers(false);if(e)e.style.filter='drop-shadow(0 6px 5px rgba(0,0,0,.4))'},t);t+=150;
+  setTimeout(()=>hstep(sx,sy-44,180,e,sx,sy),t);t+=180;
+  setTimeout(()=>hstep(tx,ty-44,500,e,sx,sy),t);t+=500;
+  setTimeout(()=>hstep(tx,ty,180,e,sx,sy),t);t+=180;
+  setTimeout(()=>{fingers(true);if(e)e.style.filter=''},t);t+=230;
+  lastX=tx;
+});
+setTimeout(()=>{fingers(false);hstep(lastX,-170,600);setS('STABLE · UNLOCKING')},t);
+"""
+
+_WARN = {"TSUNAMI": "WARNING — TSUNAMI EVENT", "METEOR": "WARNING — METEOR INBOUND",
+         "GIANT": "WARNING — GIANT ROBOT EVENT", "QUAKE": "WARNING — EARTHQUAKE EVENT"}
+
+
+def build_anim(an):
+    """이벤트 연출 HTML. 좌표는 실제 게임 데이터(an)와 동일하다."""
+    kind, before = an["kind"], an["before"]
+    body, css = [], _CSS
+    for r in range(g.N):
+        for c in range(g.N):
+            v = before[r][c]
+            if v in (g.BLACK, g.WHITE):
+                body.append(_stone(r, c, v, f'id="s{r}_{c}"'))
+            elif v == g.CRATER:
+                body.append(_stone(r, c, v))
+    if kind == "TSUNAMI":
+        css += _TSUNAMI_CSS
+        body.append("".join('<div class="ring"></div>' for _ in range(3)))
+        kind_js = _TSUNAMI_JS
+    elif kind == "METEOR":
+        css += _METEOR_CSS
+        cr, cc = an["center"]
+        body.append(_stone(cr, cc, g.CRATER, 'id="newcr"').replace('class="st cr"', 'class="st cr new"'))
+        body.append(f'<div id="zone" style="left:{PAD + cc * CS - 3 * CS // 2}px;top:{PAD + cr * CS - 3 * CS // 2}px;width:{3 * CS}px;height:{3 * CS}px"></div>')
+        body.append(f'<div id="met" style="left:{PAD + cc * CS - 22}px;top:{PAD + cr * CS - 22}px;transform:translate(340px,-340px)"></div>')
+        kind_js = _METEOR_JS
+    elif kind == "GIANT":
+        body.append(_HAND_SVG)
+        kind_js = _GIANT_JS
     else:
-        st.caption("AI: 기본 휴리스틱 (키 입력 시 Groq가 후보 수 중 선택)")
-    st.divider()
-    st.button("새 게임", on_click=init_state, use_container_width=True, key="new_game_side")
+        kind_js = _QUAKE_JS
+    data = {k: an[k] for k in ("moves", "center", "destroyed", "axis") if k in an}
+    css = css.replace("%BW%", str(BW)).replace("%ST%", str(ST)).replace("%WTOP%", str(BW // 2 - 40))
+    html = (f'<!doctype html><html><head><meta charset="utf-8"><style>{css}</style></head><body>'
+            f'<div id="wrap"><div id="status"></div><div id="board">{_grid_svg()}{"".join(body)}'
+            f'<div id="warn">{_WARN[kind]}</div><div id="flash"></div></div></div>'
+            f'<script>const DATA={json.dumps(data)},CS={CS},PAD={PAD},BW={BW};{_COMMON_JS}{kind_js}</script></body></html>')
+    return html
+
+
+# ---------------------------------------------------------------- 보드(버튼 그리드) 스타일 — 영역 폭에 맞춰 커짐(최대 540px)
+def board_css():
+    base = """
+.st-key-board{width:100%;max-width:540px;container-type:inline-size;gap:0!important}
+.st-key-board [data-testid="stVerticalBlock"]{gap:0!important}
+.st-key-board [data-testid="stHorizontalBlock"]{gap:0!important;flex-wrap:nowrap!important;width:100cqw}
+.st-key-board [data-testid="stColumn"],.st-key-board [data-testid="column"]{flex:0 0 calc(100cqw/15)!important;width:calc(100cqw/15)!important;min-width:0!important;padding:0!important}
+.st-key-board [data-testid="stColumn"]>div,.st-key-board [data-testid="column"]>div{gap:0!important}
+.st-key-board [class*="st-key-c_"]{background:#e3b869;border:.5px solid #b98a45;width:calc(100cqw/15);height:calc(100cqw/15);box-sizing:border-box}
+.st-key-board [class*="st-key-c_"] [data-testid="stButton"]{width:100%;height:100%}
+.st-key-board [class*="st-key-c_"] button{width:100%;height:100%;min-height:0;padding:0;border:none;background:transparent;border-radius:50%;line-height:1}
+.st-key-board button *{color:inherit!important;font-size:10px;line-height:1;margin:0}
+.st-key-board button{color:rgba(90,61,26,.4)!important}
+.st-key-board button:disabled{opacity:1!important;cursor:default}
+.st-key-board button:hover:not(:disabled){background:rgba(0,0,0,.14)!important}
+"""
+    rules = []
+    for r in range(g.N):
+        for c in range(g.N):
+            v = S.board[r][c]
+            if v == g.EMPTY:
+                continue
+            bg = {g.BLACK: "radial-gradient(circle at 35% 30%,#777,#0d0d0d 65%)",
+                  g.WHITE: "radial-gradient(circle at 35% 30%,#fff,#cfcfcf 70%)",
+                  g.CRATER: "radial-gradient(circle,#2a1c0e 35%,#6b4a24 70%)"}[v]
+            ring = "box-shadow:0 0 0 2px #e53935!important;" if S.last == (r, c) else ""
+            rules.append(f".st-key-c_{r}_{c} button{{background:{bg}!important;color:transparent!important;"
+                         f"transform:scale(.86);{ring}}}")
+    return "<style>" + base + "".join(rules) + "</style>"
+
 
 # ---------------------------------------------------------------- 메인 화면
 phase2 = S.moves >= 5
 st.markdown(
     "<div style='padding:10px 16px;border-radius:6px;font-family:monospace;letter-spacing:.08em;"
-    + ("background:#2b0f14;color:#ff6b6b'>PHASE 02 · ARCADE — 돌발 이벤트 / 특수 능력 활성"
+    + ("background:#2b0f14;color:#ff6b6b'>PHASE 02 · ARCADE — 돌발 이벤트 활성"
        if phase2 else "background:#f1ece1;color:#6b5a3e'>PHASE 01 · CLASSIC — 평범한 오목")
     + "</div>", unsafe_allow_html=True)
 
-left, right = st.columns([3, 2], gap="large")
+left, right = st.columns([5, 3], gap="large")
+anim_dur = 0
 
 with left:
-    if S.winner:
-        hint = "GAME OVER"
-    elif S.mode == "remove":
-        hint = "REMOVE — 제거할 AI 돌을 클릭"
-    elif S.mode == "double":
-        hint = f"DOUBLE — {S.double_left}개 더 착수"
-    elif S.turn == g.PLAYER:
-        hint = "YOUR TURN"
+    if S.anim:
+        anim_dur = S.anim["dur"]
+        html = build_anim(S.anim)
+        if hasattr(st, "iframe"):          # components.v1.html 은 폐기 예정 → 신규 API 우선
+            st.iframe(html, height=BW + 44)
+        else:
+            components.html(html, height=BW + 44)
     else:
-        hint = "AI THINKING..."
-    board_component(
-        state=dict(board=S.board, last=list(S.last) if S.last else None, mode=S.mode,
-                   can_click=bool(S.turn == g.PLAYER and not S.winner and not S.anim),
-                   phase2=phase2, hint=hint, anim=S.anim),
-        key="omok_board", default=None, on_change=on_board_click)
+        st.markdown(board_css(), unsafe_allow_html=True)
+        locked = S.turn != g.PLAYER or S.winner is not None
+        with st.container(key="board"):
+            for r in range(g.N):
+                cols = st.columns(g.N, gap="small")
+                for c in range(g.N):
+                    v = S.board[r][c]
+                    cols[c].button({g.EMPTY: "·", g.BLACK: "●", g.WHITE: "○", g.CRATER: "✹"}[v],
+                                   key=f"c_{r}_{c}", on_click=on_cell, args=(r, c),
+                                   disabled=locked or v != g.EMPTY)
 
 with right:
     who = "종료" if S.winner else ("나 ●" if S.turn == g.PLAYER else "AI ○")
@@ -243,41 +393,34 @@ with right:
         st.info("무승부")
     if S.winner:
         st.button("새 게임", on_click=init_state, key="new_game_main", type="primary")
-
-    st.subheader("특수 능력")
-    up = S.uses["player"]
-    free = phase2 and S.turn == g.PLAYER and not S.winner and S.mode is None and not S.anim
-    a, b = st.columns(2)
-    a.button(f"제거 ({up['remove']})", disabled=not (free and up["remove"] > 0),
-             on_click=set_mode, args=("remove",), use_container_width=True, key="ab_remove")
-    b.button(f"이중 착수 ({up['double']})", disabled=not (free and up["double"] > 0),
-             on_click=set_mode, args=("double",), use_container_width=True, key="ab_double")
-    if not phase2:
-        st.caption("5수 이후 사용 가능")
-    elif S.mode == "remove":
-        st.warning("제거할 AI 돌을 클릭하세요 (턴 소모)")
-        st.button("취소", on_click=cancel_mode, key="cancel_mode")
-    elif S.mode == "double":
-        st.warning(f"이번 턴에 {S.double_left}개 더 놓을 수 있습니다")
-        if S.double_left == 2:
-            st.button("취소", on_click=cancel_mode, key="cancel_mode")
-    else:
-        st.caption(f"AI 남은 능력 — 제거 {S.uses['ai']['remove']} · 이중 착수 {S.uses['ai']['double']}")
-
     if S.ai_say:
         st.markdown(f"**AI:** {S.ai_say}")
+
+    with st.expander("설정", expanded=False):
+        groq_key = st.text_input("Groq API Key (BYOK)", type="password", key="groq_key",
+                                 help="브라우저 세션에만 보관되며 저장·로그되지 않습니다.")
+        model = st.text_input("모델", value=g.DEFAULT_MODEL, key="groq_model")
+        st.slider("이벤트 발생 확률 (%)", 0, 60, 30, 5, key="event_prob")
+        if groq_key:
+            st.caption("AI: Groq 연동 중 (강제수는 직접 계산)")
+            if S.llm_err:
+                st.warning(f"Groq 호출 실패 → 기본 AI로 대체: {S.llm_err}")
+        else:
+            st.caption("AI: 기본 휴리스틱 (키 입력 시 Groq가 후보 수 중 선택)")
+        st.button("새 게임", on_click=init_state, key="new_game_side")
+
     st.subheader("기록")
     for tag, msg in reversed(S.log):
         st.text(f"[{tag}] {msg}")
 
 # ---------------------------------------------------------------- 진행 (렌더 이후)
 if S.anim:                                   # 애니메이션 동안 입력 잠금 → 종료 후 재개
-    time.sleep((S.anim["dur"] + 700) / 1000 * ANIM_SCALE)
+    time.sleep((anim_dur + 700) / 1000 * ANIM_SCALE)
     S.anim = None
     st.rerun()
 elif S.turn == g.AI and not S.winner:
     with st.spinner("AI가 생각 중..."):
-        decision = g.ai_decide(g.copy_board(S.board), S.uses["ai"], S.moves,
-                               api_key=groq_key.strip() if groq_key else "", model=model or g.DEFAULT_MODEL)
+        decision = g.ai_decide(g.copy_board(S.board), api_key=groq_key.strip() if groq_key else "",
+                               model=model or g.DEFAULT_MODEL)
         apply_ai(decision)
     st.rerun()
